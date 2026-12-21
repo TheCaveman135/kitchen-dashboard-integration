@@ -13,7 +13,7 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .client import CannotConnect, DashboardClient
-from .const import DOMAIN, PLATFORMS, SLOTS, appearance_options, migrate_appearance_options
+from .const import DOMAIN, PLATFORMS, SLOTS, appearance_options, long_press_options, migrate_appearance_options
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hub = DashboardHub(hass, entry)
     try:
-        await hub.client.connect(hub.mapped_slots, appearance_options(entry.options))
+        await hub.connect()
         if hub.client.info['device_id'] != entry.unique_id:
             await hub.client.close()
             raise ConfigEntryNotReady('A different dashboard is at this address; reconfigure the entry')
@@ -60,6 +60,10 @@ class DashboardHub:
     def mapped_slots(self):
         return [slot for slot in SLOTS if self.entry.options.get(slot)]
 
+    async def connect(self):
+        options = self.entry.options
+        await self.client.connect(self.mapped_slots, appearance_options(options), long_press_options(options))
+
     @callback
     def listen(self, callback_func, *, presses=False):
         listeners = self.press_listeners if presses else self.listeners
@@ -79,7 +83,7 @@ class DashboardHub:
         while not self.stopping:
             try:
                 if not self.client.connected:
-                    await self.client.connect(self.mapped_slots, appearance_options(self.entry.options))
+                    await self.connect()
                     if self.client.info['device_id'] != self.entry.unique_id:
                         raise CannotConnect('Dashboard identity changed')
                 delay = 1
@@ -97,16 +101,20 @@ class DashboardHub:
     async def _message(self, data):
         if data.get('type') == 'state':
             self.notify()
-        elif data.get('type') == 'press':
+        elif data.get('type') in ('press', 'long_press'):
+            kind = data['type']
+            if kind == 'long_press' and not self.client.supports_long_press:
+                return
             press_id, slot = data.get('press_id'), data.get('slot')
             if not isinstance(press_id, str) or len(press_id) > 128 or slot not in SLOTS or press_id in self.seen:
                 return
             self.seen.append(press_id)
             for listener in list(self.press_listeners):
-                listener(slot)
-            if not data.get('managed', False):
+                listener(slot, kind)
+            if data.get('managed') is not True:
                 return
-            task = self.hass.async_create_task(self._activate(slot, press_id), f'Kitchen Dashboard {slot}')
+            key = slot if kind == 'press' else f'{slot}_long_press'
+            task = self.hass.async_create_task(self._activate(key, press_id), f'Kitchen Dashboard {key}')
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 

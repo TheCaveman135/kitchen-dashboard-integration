@@ -20,7 +20,13 @@ class DashboardClient:
         self._next_id = 1
         self._pending: dict[int, asyncio.Future] = {}
 
-    async def connect(self, slots: list[str] | None = None, appearance: dict | None = None):
+    @property
+    def supports_long_press(self) -> bool:
+        features = self.info.get('capabilities')
+        return isinstance(features, list) and 'long_press' in features
+
+    async def connect(self, slots: list[str] | None = None, appearance: dict | None = None,
+                      long_press: dict | None = None):
         try:
             async with asyncio.timeout(8):
                 self.ws = await self.session.ws_connect(self.url, heartbeat=10, max_msg_size=16384)
@@ -32,7 +38,10 @@ class DashboardClient:
                 self.info = hello
                 self.state = hello.get('state', {})
                 if slots is not None:
-                    await self.ws.send_json({'type': 'subscribe', 'id': 0, 'slots': slots, 'appearance': appearance or {}})
+                    subscription = {'type': 'subscribe', 'id': 0, 'slots': slots, 'appearance': appearance or {}}
+                    if self.supports_long_press and long_press is not None:
+                        subscription['long_press'] = long_press
+                    await self.ws.send_json(subscription)
                     while True:
                         reply = await self.ws.receive_json()
                         if reply.get('type') == 'state':
@@ -53,6 +62,8 @@ class DashboardClient:
     async def request(self, kind: str, **data):
         if not self.connected or self.ws is None:
             raise CannotConnect('Dashboard is offline')
+        if kind == 'long_press' and not self.supports_long_press:
+            raise CannotConnect('Install dashboard firmware 0.4.0 or newer to use long presses')
         request_id = self._next_id
         self._next_id += 1
         future = asyncio.get_running_loop().create_future()

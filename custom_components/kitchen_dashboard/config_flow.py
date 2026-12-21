@@ -6,10 +6,11 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigFlow, OptionsFlowWithReload
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import section
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .client import CannotConnect, DashboardClient
-from .const import DEFAULT_PORT, DEFAULT_APPEARANCE, DOMAIN, SLOTS, appearance_options
+from .const import DEFAULT_PORT, DEFAULT_APPEARANCE, DOMAIN, HOLD_DEFAULTS, SLOTS, appearance_options
 
 SUPPORTED_ICONS = frozenset(json.loads(Path(__file__).with_name('supported_icons.json').read_text()))
 
@@ -66,30 +67,98 @@ class KitchenDashboardConfigFlow(ConfigFlow, domain=DOMAIN):
         return KitchenDashboardOptionsFlow()
 
 
+def _button_schema(slot, defaults):
+    def action():
+        return selector.EntitySelector(selector.EntitySelectorConfig(domain=['scene', 'script']))
+
+    def field(name):
+        key = f'{slot}_{name}'
+        return vol.Optional(key, default=defaults[key])
+
+    return vol.Schema({
+        vol.Optional(slot): action(),
+        vol.Optional(f'{slot}_long_press'): action(),
+        field('hold_seconds'): selector.NumberSelector(selector.NumberSelectorConfig(
+            min=0.4, max=2.0, step=0.1, unit_of_measurement='s',
+            mode=selector.NumberSelectorMode.SLIDER,
+        )),
+        field('hold_icon'): selector.IconSelector(),
+        field('hold_color'): selector.ColorRGBSelector(),
+        field('icon'): selector.IconSelector(),
+        field('color'): selector.ColorRGBSelector(),
+        field('background'): selector.ColorRGBSelector(),
+    })
+
+
+def _read_options(current, submitted):
+    # Keep the original flat storage keys, even though the form is grouped.
+    # A cleared optional entity is omitted by the frontend.
+    options = dict(current)
+    for index, slot in enumerate(SLOTS, 1):
+        group = f'button_{index}'
+        if group in submitted:
+            values = submitted[group]
+            options.pop(slot, None)
+            options.pop(f'{slot}_long_press', None)
+        else:
+            values = submitted
+        keys = [slot, f'{slot}_long_press']
+        keys.extend(f'{slot}_{field}' for field in (*DEFAULT_APPEARANCE[slot], *HOLD_DEFAULTS))
+        for key in keys:
+            if key not in values:
+                continue
+            if values[key] in (None, ''):
+                options.pop(key, None)
+            else:
+                options[key] = values[key]
+    return options
+
+
+def _validate_options(hass, options):
+    for slot, style in appearance_options(options).items():
+        for key in (slot, f'{slot}_long_press'):
+            entity = options.get(key)
+            if entity is not None and (not isinstance(entity, str) or
+                    entity.partition('.')[0] not in ('scene', 'script') or hass.states.get(entity) is None):
+                return 'invalid_entity'
+        duration = options.get(f'{slot}_hold_seconds', HOLD_DEFAULTS['hold_seconds'])
+        if type(duration) not in (int, float) or not 0.4 <= duration <= 2.0:
+            return 'invalid_duration'
+        for icon in (style['icon'], options.get(f'{slot}_hold_icon', HOLD_DEFAULTS['hold_icon'])):
+            if not isinstance(icon, str) or icon not in SUPPORTED_ICONS:
+                return 'invalid_icon'
+        for rgb in (style['color'], style['background'], options.get(f'{slot}_hold_color', HOLD_DEFAULTS['hold_color'])):
+            if not isinstance(rgb, list) or len(rgb) != 3 or any(type(n) is not int or not 0 <= n <= 255 for n in rgb):
+                return 'invalid_color'
+    return None
+
+
 class KitchenDashboardOptionsFlow(OptionsFlowWithReload):
     async def async_step_init(self, user_input=None):
         errors = {}
+        selected = self.config_entry.options
         if user_input is not None:
-            selected = {key: value for key, value in user_input.items() if value not in (None, '')}
-            entities = {key: value for key, value in selected.items() if key in SLOTS}
-            if any(not isinstance(value, str) or value.split('.')[0] not in ('scene', 'script') or self.hass.states.get(value) is None for value in entities.values()):
-                errors['base'] = 'invalid_entity'
-            else:
-                for style in appearance_options(selected).values():
-                    if not isinstance(style['icon'], str) or style['icon'] not in SUPPORTED_ICONS:
-                        errors['base'] = 'invalid_icon'
-                        break
-                    for field in ('color', 'background'):
-                        rgb = style[field]
-                        if not isinstance(rgb, list) or len(rgb) != 3 or any(type(n) is not int or not 0 <= n <= 255 for n in rgb):
-                            errors['base'] = 'invalid_color'
-                if not errors:
-                    return self.async_create_entry(title='', data=selected)
+            selected = _read_options(selected, user_input)
+            error = _validate_options(self.hass, selected)
+            if error is None:
+                return self.async_create_entry(title='', data=selected)
+            errors['base'] = error
+
         schema = {}
-        defaults = {**{f'{slot}_{field}': value for slot, style in DEFAULT_APPEARANCE.items() for field, value in style.items()}, **self.config_entry.options}
-        for slot in SLOTS:
-            schema[vol.Optional(slot)] = selector.EntitySelector(selector.EntitySelectorConfig(domain=['scene', 'script']))
-            schema[vol.Optional(f'{slot}_icon', default=defaults[f'{slot}_icon'])] = selector.IconSelector()
-            for field in ('color', 'background'):
-                schema[vol.Optional(f'{slot}_{field}', default=defaults[f'{slot}_{field}'])] = selector.ColorRGBSelector()
-        return self.async_show_form(step_id='init', data_schema=self.add_suggested_values_to_schema(vol.Schema(schema), defaults), errors=errors)
+        defaults = {}
+        for index, slot in enumerate(SLOTS, 1):
+            group = f'button_{index}'
+            fields = {**DEFAULT_APPEARANCE[slot], **HOLD_DEFAULTS}
+            values = {f'{slot}_{field}': selected.get(f'{slot}_{field}', value)
+                      for field, value in fields.items()}
+            for key in (slot, f'{slot}_long_press'):
+                if key in selected:
+                    values[key] = selected[key]
+            defaults[group] = values
+            schema[vol.Required(group)] = section(
+                _button_schema(slot, values), {'collapsed': index != 1 and not errors}
+            )
+        return self.async_show_form(
+            step_id='init', errors=errors,
+            data_schema=self.add_suggested_values_to_schema(vol.Schema(schema), defaults),
+        )

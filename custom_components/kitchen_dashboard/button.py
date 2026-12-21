@@ -6,12 +6,19 @@ from .const import SLOTS, SLOT_NAMES, DEFAULT_APPEARANCE
 from .entity import DashboardEntity
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    async_add_entities([DashboardButton(entry.runtime_data, slot) for slot in (*SLOTS, 'wake')])
+    hub = entry.runtime_data
+    async_add_entities([DashboardButton(hub, slot) for slot in (*SLOTS, 'wake')]
+                       + [DashboardButton(hub, slot, long_press=True) for slot in SLOTS])
 
 class DashboardButton(DashboardEntity, ButtonEntity):
-    def __init__(self, hub, slot):
-        super().__init__(hub, f'activate_{slot}')
+    def __init__(self, hub, slot, *, long_press=False):
+        key = f'hold_{slot}' if long_press else f'activate_{slot}'
+        super().__init__(hub, key, long_press=long_press)
         self.slot = slot
+        if long_press:
+            self._attr_name = 'Hold ' + SLOT_NAMES[slot]
+            self._attr_icon = 'mdi:gesture-tap-hold'
+            return
         self._attr_name = 'Wake screen' if slot == 'wake' else SLOT_NAMES[slot]
         self._attr_icon = hub.entry.options.get(f'{slot}_icon', DEFAULT_APPEARANCE[slot]['icon']) if slot != 'wake' else 'mdi:monitor'
 
@@ -20,6 +27,6 @@ class DashboardButton(DashboardEntity, ButtonEntity):
             if self.slot == 'wake':
                 await self.hub.client.request('wake')
             else:
-                await self.hub.client.request('press', slot=self.slot)
+                await self.hub.client.request('long_press' if self.long_press else 'press', slot=self.slot)
         except CannotConnect as error:
             raise HomeAssistantError(str(error)) from error
