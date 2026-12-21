@@ -8,14 +8,18 @@ import aiohttp
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, Platform
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.core import Context, HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .actions import run_actions
 from .client import CannotConnect, DashboardClient
 from .const import DOMAIN, PLATFORMS, SLOTS, appearance_options, long_press_options, migrate_appearance_options
 
 _LOGGER = logging.getLogger(__name__)
+# The display expires pending gestures after ten seconds. Longer sequences
+# keep running in HA after the display receives an acceptance acknowledgement.
+ACK_TIMEOUT = 8
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if entry.version == 1:
@@ -53,6 +57,7 @@ class DashboardHub:
         self.press_listeners: set[Callable] = set()
         self.seen = deque(maxlen=256)
         self.tasks: set[asyncio.Task] = set()
+        self.action_contexts: set[str] = set()
         self.runner = None
         self.stopping = False
 
@@ -114,29 +119,42 @@ class DashboardHub:
             if data.get('managed') is not True:
                 return
             key = slot if kind == 'press' else f'{slot}_long_press'
-            task = self.hass.async_create_task(self._activate(key, press_id), f'Kitchen Dashboard {key}')
+            task = self.hass.async_create_background_task(
+                self._activate(key, press_id), f'Kitchen Dashboard {key}'
+            )
             self.tasks.add(task)
             task.add_done_callback(self.tasks.discard)
 
-    async def _activate(self, slot, press_id):
-        entity_id = self.entry.options.get(slot)
-        success = False
+    async def _run_assignment(self, key):
+        context = Context()
+        self.action_contexts.add(context.id)
         try:
-            if not isinstance(entity_id, str) or entity_id.split('.')[0] not in ('scene', 'script'):
-                raise HomeAssistantError('No scene or script assigned')
-            state = self.hass.states.get(entity_id)
-            if state is None or state.state == 'unavailable':
-                raise HomeAssistantError('Assigned scene or script is unavailable')
-            async with asyncio.timeout(8):
-                await self.hass.services.async_call(entity_id.split('.')[0], 'turn_on', {'entity_id': entity_id}, blocking=True)
-            success = True
-        except (HomeAssistantError, TimeoutError) as error:
-            _LOGGER.warning('Unable to activate dashboard slot %s: %s', slot, error)
+            await run_actions(self.hass, key, self.entry.options.get(key), context)
+        except Exception as error:
+            # A third-party action can raise its own exception with private data.
+            _LOGGER.warning('Kitchen Dashboard action %s failed (%s)', key, type(error).__name__)
+            return False
         finally:
+            self.action_contexts.discard(context.id)
+        return True
+
+    async def _activate(self, key, press_id):
+        action = self.hass.async_create_background_task(
+            self._run_assignment(key), f'Kitchen Dashboard run {key}'
+        )
+        try:
+            done, _ = await asyncio.wait({action}, timeout=ACK_TIMEOUT)
+            success = action.result() if done else True
             try:
                 await self.client.acknowledge(press_id, success)
             except (aiohttp.ClientError, OSError, RuntimeError):
                 pass
+            if not done:
+                await action
+        finally:
+            if not action.done():
+                action.cancel()
+                await asyncio.gather(action, return_exceptions=True)
 
     async def stop(self):
         self.stopping = True

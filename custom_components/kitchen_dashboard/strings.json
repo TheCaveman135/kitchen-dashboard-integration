@@ -32,7 +32,7 @@
     "step": {
       "init": {
         "title": "Customize buttons",
-        "description": "Choose a scene or script for each gesture. An empty tap uses the local lighting preset. An empty long press sends only its own event. Long presses require dashboard firmware 0.4.0 or newer.",
+        "description": "Add actions to each gesture. For example, tap to turn on a light and hold to dim it. An empty tap uses the local preset. An empty hold sends an event only. Holds require firmware 0.4.0 or newer.",
         "sections": {
           "button_1": {
             "name": "Custom Button 1",
@@ -86,10 +86,11 @@
       }
     },
     "error": {
-      "invalid_entity": "Choose an existing scene or script, or clear the field.",
+      "invalid_entity": "Choose an action for this entity, or clear the assignment.",
       "invalid_icon": "Choose a supported Material Design icon (mdi:).",
       "invalid_color": "Choose an RGB color with values between 0 and 255.",
-      "invalid_duration": "Choose a hold time between 0.4 and 2 seconds."
+      "invalid_duration": "Choose a hold time between 0.4 and 2 seconds.",
+      "invalid_action": "Check the actions for each button. Choose a valid action and complete its settings."
     }
   }
 }

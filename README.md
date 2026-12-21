@@ -1,6 +1,6 @@
 # Kitchen Dashboard for Home Assistant
 
-Give each of the three Kitchen Dashboard buttons a tap action and a long-press action in Home Assistant. Choose scenes or scripts, set how long to hold each button, and customize its icons and colors.
+Give each of the three Kitchen Dashboard buttons separate tap and long-press actions. Use Home Assistant's action editor to control lights, switches, fans, media players and other devices. Each gesture can run a sequence of actions.
 
 This repository contains the Home Assistant integration. Dashboard firmware is distributed separately through the display's **Update Firmware** button. Installing this integration does not install or update the display firmware.
 
@@ -8,8 +8,8 @@ This repository contains the Home Assistant integration. Dashboard firmware is d
 
 Home Assistant 2026.11 moved community integrations into the built-in [Marketplace](https://www.home-assistant.io/integrations/marketplace/). Existing HACS installations and custom repositories migrate automatically. Keep the existing Kitchen Dashboard entry so your button assignments and styles stay in place.
 
-1. Open [**Settings → Updates**](https://my.home-assistant.io/redirect/updates/) and update **Kitchen Dashboard**. Restart Home Assistant to load the update.
-2. On the display, choose **Update Firmware → Update Now**. Long presses require **0.4.0 or newer** on both sides. Either update can go first.
+1. Open [**Settings → Updates**](https://my.home-assistant.io/redirect/updates/) and update **Kitchen Dashboard** to **0.5.0** or newer. Restart Home Assistant. Your existing scene and script assignments remain editable.
+2. The display supports long presses on firmware **0.4.0** or newer. If you already have it, the new actions need no display update. Earlier compatible firmware can use the new tap actions.
 3. Open **Settings → Devices & services → Kitchen Dashboard → Configure** to set the actions.
 
 If the update is missing, open **Settings → Marketplace** as an administrator and look for Kitchen Dashboard among installed projects. Follow any prompts to connect GitHub. The Marketplace checks custom repositories added by link every 48 hours. For a manual installation, use the [manual update steps](#manual-installation).
@@ -28,12 +28,20 @@ If the dashboard still shows its initial **Update Now** screen, finish that upda
 
 ## Customize the buttons
 
-Open **Settings → Devices & services → Kitchen Dashboard → Configure**. Expand **Custom Button 1**, **2** or **3**, make your choices and save. For example, a quick tap can turn on a cooking scene and a hold on the same button can run a cleanup script.
+Open **Settings → Devices & services → Kitchen Dashboard → Configure**. Expand **Custom Button 1**, **2** or **3**.
+
+### Example — control two lights
+
+1. Under **Tap action**, add **Light → Turn on**. Choose the lights over the sink and table as targets and set brightness to 60%.
+2. Under **Long-press action**, add **Light → Turn off** and choose those two lights.
+3. Save. Tap to turn both lights on at the chosen level, or hold until the outline fills to turn them off.
+
+Use **Light → Toggle** to switch a light on and off with successive taps. You can also add steps, delays, conditions, scenes and scripts. Choose the [Home Assistant action](https://www.home-assistant.io/docs/automation/action/) first, then select compatible targets and settings. Read-only sensors can provide a condition, such as running a light action only when the room is dark.
 
 | Setting | What it does |
 | --- | --- |
-| Tap action | Select a scene or script. Leave it empty to use the local lighting preset. |
-| Long-press action | Select a separate scene or script. Leave it empty to send only a long-press event. |
+| Tap action | Add one or more actions. Leave empty to use the local lighting preset. |
+| Long-press action | Add independent actions. Leave empty to send only a long-press event. |
 | Hold time | Choose 0.4–2 seconds in steps of 0.1 seconds. The default is 0.8 seconds. |
 | Long-press animation color and confirmation icon | Choose the outline color and the icon that pulses when the gesture is sent. |
 | Button icon, icon color and background color | Customize the button's resting appearance. |
@@ -52,7 +60,9 @@ Download `kitchen_dashboard.zip` from the [latest release](https://github.com/Th
 
 The dashboard and Home Assistant must be able to reach each other on your LAN or private VPN. The display listens on port **8766**. Its API is designed for a trusted local network; do not forward this port to the internet. One Home Assistant instance can manage a dashboard at a time.
 
-When disconnected, the display keeps its local power, brightness, color, and lighting preset controls. Home Assistant scene actions are not cached or replayed after reconnecting. The integration also provides button-press events, remote button activation, a wake-screen button, and connectivity diagnostics.
+Action definitions and targets stay in Home Assistant. Anyone who can use the screen can trigger the actions you assign. Avoid targeting the same dashboard's remote controls from its own actions. Long sequences continue in Home Assistant after the display acknowledges the gesture. Reloading the integration stops in-progress sequences.
+
+When disconnected, the display keeps its local power, brightness, color, and lighting preset controls. Missed gestures are never replayed on reconnect. The integration also provides button-press events, remote button activation, a wake-screen button, and connectivity diagnostics.
 
 ## Development
 

@@ -1,4 +1,4 @@
-"""Connect a local dashboard and customize its three scene buttons."""
+"""Connect a local dashboard and customize its three buttons."""
 from __future__ import annotations
 import json
 from pathlib import Path
@@ -7,8 +7,10 @@ from homeassistant.config_entries import ConfigFlow, OptionsFlowWithReload
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from .actions import ACTION_KEYS, editor_actions, entity_action, validate_actions
 from .client import CannotConnect, DashboardClient
 from .const import DEFAULT_PORT, DEFAULT_APPEARANCE, DOMAIN, HOLD_DEFAULTS, SLOTS, appearance_options
 
@@ -68,16 +70,13 @@ class KitchenDashboardConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 def _button_schema(slot, defaults):
-    def action():
-        return selector.EntitySelector(selector.EntitySelectorConfig(domain=['scene', 'script']))
-
     def field(name):
         key = f'{slot}_{name}'
         return vol.Optional(key, default=defaults[key])
 
     return vol.Schema({
-        vol.Optional(slot): action(),
-        vol.Optional(f'{slot}_long_press'): action(),
+        vol.Optional(slot): selector.ActionSelector(),
+        vol.Optional(f'{slot}_long_press'): selector.ActionSelector(),
         field('hold_seconds'): selector.NumberSelector(selector.NumberSelectorConfig(
             min=0.4, max=2.0, step=0.1, unit_of_measurement='s',
             mode=selector.NumberSelectorMode.SLIDER,
@@ -92,7 +91,7 @@ def _button_schema(slot, defaults):
 
 def _read_options(current, submitted):
     # Keep the original flat storage keys, even though the form is grouped.
-    # A cleared optional entity is omitted by the frontend.
+    # A cleared selector can be omitted or sent as an empty list.
     options = dict(current)
     for index, slot in enumerate(SLOTS, 1):
         group = f'button_{index}'
@@ -107,20 +106,30 @@ def _read_options(current, submitted):
         for key in keys:
             if key not in values:
                 continue
-            if values[key] in (None, ''):
+            if values[key] in (None, '') or (key in ACTION_KEYS and values[key] == []):
                 options.pop(key, None)
+            elif (key in ACTION_KEYS and isinstance(current.get(key), str)
+                  and values[key] == editor_actions(current[key])):
+                options[key] = current[key]
             else:
                 options[key] = values[key]
     return options
 
 
-def _validate_options(hass, options):
+async def _validate_options(hass, options):
     for slot, style in appearance_options(options).items():
         for key in (slot, f'{slot}_long_press'):
-            entity = options.get(key)
-            if entity is not None and (not isinstance(entity, str) or
-                    entity.partition('.')[0] not in ('scene', 'script') or hass.states.get(entity) is None):
-                return 'invalid_entity'
+            value = options.get(key)
+            if value is None:
+                continue
+            if isinstance(value, str):
+                if hass.states.get(value) is None or not hass.services.has_service(*entity_action(value)):
+                    return 'invalid_entity'
+                continue
+            try:
+                await validate_actions(hass, value)
+            except (vol.Invalid, HomeAssistantError, ValueError, TypeError):
+                return 'invalid_action'
         duration = options.get(f'{slot}_hold_seconds', HOLD_DEFAULTS['hold_seconds'])
         if type(duration) not in (int, float) or not 0.4 <= duration <= 2.0:
             return 'invalid_duration'
@@ -139,7 +148,7 @@ class KitchenDashboardOptionsFlow(OptionsFlowWithReload):
         selected = self.config_entry.options
         if user_input is not None:
             selected = _read_options(selected, user_input)
-            error = _validate_options(self.hass, selected)
+            error = await _validate_options(self.hass, selected)
             if error is None:
                 return self.async_create_entry(title='', data=selected)
             errors['base'] = error
@@ -152,8 +161,7 @@ class KitchenDashboardOptionsFlow(OptionsFlowWithReload):
             values = {f'{slot}_{field}': selected.get(f'{slot}_{field}', value)
                       for field, value in fields.items()}
             for key in (slot, f'{slot}_long_press'):
-                if key in selected:
-                    values[key] = selected[key]
+                values[key] = editor_actions(selected.get(key))
             defaults[group] = values
             schema[vol.Required(group)] = section(
                 _button_schema(slot, values), {'collapsed': index != 1 and not errors}

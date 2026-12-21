@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 from aiohttp import web
 from homeassistant.core import HomeAssistant
@@ -100,6 +101,13 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.async_block_till_done()
         await asyncio.sleep(.1)
 
+    async def gesture(self, slot, kind, press_id):
+        await self.fake.press(slot, press_id, kind=kind)
+        async with asyncio.timeout(3):
+            while not any(ack['press_id'] == press_id for ack in self.fake.acks):
+                await asyncio.sleep(.01)
+        return next(ack['success'] for ack in self.fake.acks if ack['press_id'] == press_id)
+
     async def test_setup_and_device_entities(self):
         await self.setup_entry()
         states = [s for s in self.hass.states.async_all() if 'kitchen_dashboard_test' in s.entity_id]
@@ -128,19 +136,24 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             fields = {field['name']:field for field in group['schema']}
             self.assertEqual(len(fields), 8)
             self.assertEqual(fields[slot + '_hold_seconds']['default'], .8)
-            self.assertEqual(fields[slot + '_long_press']['selector']['entity']['domain'], ['scene','script'])
+            for key in (slot, slot + '_long_press'):
+                self.assertIn('action', fields[key]['selector'])
             values[group['name']] = {key: field['description']['suggested_value']
                                      for key, field in fields.items() if 'description' in field}
-        self.assertEqual(values['button_1']['cooking'], 'scene.test_cooking')
-        self.assertEqual(values['button_3'].pop('night_long_press'), 'script.test_night')
-        values['button_1'].update(cooking_long_press='script.test_night', cooking_hold_seconds=1.3,
+        self.assertEqual(values['button_1']['cooking'],
+                         [{'action':'scene.turn_on', 'target':{'entity_id':['scene.test_cooking']}}])
+        self.assertEqual(values['button_3'].pop('night_long_press'),
+                         [{'action':'script.turn_on', 'target':{'entity_id':['script.test_night']}}])
+        hold = [{'action':'light.turn_on','target':{'entity_id':'light.worktop'},
+                 'data':{'brightness_pct':65}}]
+        values['button_1'].update(cooking_long_press=hold, cooking_hold_seconds=1.3,
                                   cooking_hold_color=[255,170,10], cooking_hold_icon='mdi:sofa')
         result = await flow.async_configure(form['flow_id'], user_input=values)
         self.assertEqual(result['type'], 'create_entry', result)
         await self.hass.async_block_till_done()
         self.assertEqual(self.entry.options['cooking'], 'scene.test_cooking')
         self.assertEqual(self.entry.options['evening_icon'], 'mdi:sofa')
-        self.assertEqual(self.entry.options['cooking_long_press'], 'script.test_night')
+        self.assertEqual(self.entry.options['cooking_long_press'], hold)
         self.assertNotIn('night_long_press', self.entry.options)
         sub = [c for c in self.fake.commands if c['type']=='subscribe'][-1]
         self.assertEqual(sub['long_press']['cooking'], {
@@ -148,6 +161,7 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sub['long_press']['night']['managed'])
         self.assertNotIn('script.test_night', json.dumps(sub))
         self.assertNotIn('scene.test_cooking', json.dumps(sub))
+        self.assertNotIn('light.worktop', json.dumps(sub))
 
     async def test_invalid_long_press_options_are_rejected(self):
         await self.setup_entry()
@@ -300,12 +314,157 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         events=[s for s in self.hass.states.async_all('event') if s.attributes.get('event_type')=='press']
         self.assertEqual(len(events),1)
 
-    async def test_options_reject_non_scene_entity(self):
+    async def test_basic_entity_assignment_uses_available_activation_service(self):
         await self.setup_entry()
         self.hass.states.async_set('light.other','off')
-        result=await self.hass.config_entries.options.async_init(self.entry.entry_id,data={'cooking':'light.other'})
+        async def activate(call):
+            self.calls.append((call.domain, call.service, call.data['entity_id']))
+        self.hass.services.async_register('light', 'turn_on', activate)
+        self.hass.services.async_register('input_button', 'press', activate)
+        self.hass.states.async_set('input_button.test','unknown')
+        await self.assign(cooking='light.other', cooking_long_press='input_button.test')
+        self.assertTrue(await self.gesture('cooking','press','lamp'))
+        self.assertTrue(await self.gesture('cooking','long_press','helper'))
+        self.assertEqual(self.calls, [('light','turn_on','light.other'),
+                                      ('input_button','press','input_button.test')])
+        self.hass.states.async_set('sensor.other','20')
+        result=await self.hass.config_entries.options.async_init(self.entry.entry_id,data={'cooking':'sensor.other'})
         self.assertEqual(result['type'],'form')
         self.assertEqual(result['errors']['base'],'invalid_entity')
+
+    async def test_action_editor_runs_all_six_assignments_and_keeps_targets_local(self):
+        await self.setup_entry()
+        calls = []
+        async def record(call):
+            calls.append((f'{call.domain}.{call.service}', dict(call.data)))
+        choices = [
+            ('light.turn_on', ['light.worktop','light.sink'], {'brightness_pct': 65}),
+            ('light.turn_off', ['light.worktop'], {'transition': 2}),
+            ('switch.toggle', ['switch.plug'], {}),
+            ('fan.set_percentage', ['fan.office'], {'percentage': 30}),
+            ('media_player.volume_set', ['media_player.speaker'], {'volume_level': .35}),
+            ('cover.open_cover', ['cover.blind'], {}),
+        ]
+        flow = self.hass.config_entries.options
+        form = await flow.async_init(self.entry.entry_id)
+        groups, gestures = {}, []
+        for index, (action, entities, data) in enumerate(choices):
+            domain, service = action.split('.')
+            self.hass.services.async_register(domain, service, record)
+            for entity in entities:
+                self.hass.states.async_set(entity, 'off')
+            slot = ('cooking','evening','night')[index // 2]
+            kind = 'long_press' if index % 2 else 'press'
+            key = f'{slot}_long_press' if index % 2 else slot
+            group = groups.setdefault(f'button_{index // 2 + 1}', {})
+            group[key] = [{'action': action, 'target': {'entity_id': entities}, 'data': data}]
+            gestures.append((slot, kind))
+        result = await flow.async_configure(form['flow_id'], user_input=groups)
+        self.assertEqual(result['type'], 'create_entry', result)
+        await self.hass.async_block_till_done()
+        self.assertFalse(calls, 'Saving actions must never run them')
+        self.assertEqual(self.fake.subscriptions[-1], ['cooking','evening','night'])
+        for index, (slot, kind) in enumerate(gestures):
+            self.assertTrue(await self.gesture(slot, kind, str(index)))
+        self.assertEqual(calls, [(action, {**data, 'entity_id': entities})
+                                 for action, entities, data in choices])
+        self.assertNotIn('light.worktop', json.dumps(self.fake.commands))
+        from custom_components.kitchen_dashboard.diagnostics import async_get_config_entry_diagnostics
+        diagnostics = await async_get_config_entry_diagnostics(self.hass, self.entry)
+        self.assertNotIn('light.worktop', json.dumps(diagnostics, default=str))
+        self.assertNotIn('media_player.volume_set', json.dumps(diagnostics, default=str))
+
+    async def test_action_sequence_templates_delays_duplicates_and_clearing(self):
+        await self.setup_entry()
+        output = []
+        async def record(call):
+            output.append(dict(call.data))
+        self.hass.services.async_register('notify', 'kitchen', record)
+        sequence = [
+            {'action':'notify.kitchen','data':{'message':"{{ states('sensor.caption') }}"}},
+            {'delay': {'milliseconds': 40}},
+            {'action':'notify.kitchen','data':{'message':'finished'}},
+        ]
+        self.hass.states.async_set('sensor.caption', 'first')
+        await self.assign(evening=sequence, evening_long_press=sequence)
+        self.assertEqual(self.entry.options['evening'], sequence)
+        json.dumps(dict(self.entry.options))
+        self.hass.states.async_set('sensor.caption', 'second')
+        await self.fake.press('evening', 'once', kind='long_press')
+        self.assertTrue(await self.gesture('evening','long_press','once'))
+        self.assertEqual(output, [{'message':'second'}, {'message':'finished'}])
+        self.assertEqual(len(self.fake.acks), 1)
+        await self.assign(evening=[], evening_long_press=[])
+        self.assertNotIn('evening', self.entry.options)
+        self.assertNotIn('evening_long_press', self.entry.options)
+        sub = [c for c in self.fake.commands if c['type']=='subscribe'][-1]
+        self.assertFalse(sub['slots'])
+        self.assertFalse(sub['long_press']['evening']['managed'])
+
+    async def test_read_only_sensor_can_control_a_branch_and_targets_survive_reload(self):
+        await self.setup_entry()
+        calls = []
+        async def turn_on(call):
+            calls.append(dict(call.data))
+        self.hass.services.async_register('light', 'turn_on', turn_on)
+        sequence = [{'if': [{'condition':'state', 'entity_id':'binary_sensor.dark', 'state':'on'}],
+                     'then': [{'action':'light.turn_on','target':{'area_id':'kitchen'},
+                               'data':{'brightness_pct':40}}]}]
+        self.hass.states.async_set('binary_sensor.dark', 'off')
+        await self.assign(night_long_press=sequence)
+        self.assertTrue(await self.gesture('night','long_press','day'))
+        self.assertFalse(calls)
+        await self.hass.config_entries.async_reload(self.entry.entry_id)
+        self.hass.states.async_set('binary_sensor.dark', 'on')
+        self.assertTrue(await self.gesture('night','long_press','night'))
+        self.assertEqual(calls, [{'area_id':['kitchen'],'brightness_pct':40}])
+        self.assertEqual(self.entry.options['night_long_press'], sequence)
+
+    async def test_bad_actions_are_rejected_and_missing_services_fail_without_replay(self):
+        await self.setup_entry()
+        for value in ([{'action':'broken'}], [{'nonsense':1}], [3], {'wrong':True}):
+            result = await self.hass.config_entries.options.async_init(
+                self.entry.entry_id, data={'night_long_press':value})
+            self.assertEqual(result['errors']['base'], 'invalid_action')
+            self.hass.config_entries.options.async_abort(result['flow_id'])
+        await self.assign(night='scene.test_cooking', night_long_press=[{'action':'missing.test'}])
+        self.assertFalse(await self.gesture('night','long_press','unknown'))
+        self.assertFalse(self.calls)
+        self.assertEqual(len(self.fake.acks), 1)
+
+    async def test_long_sequence_acknowledged_once_and_stopped_on_unload(self):
+        await self.setup_entry()
+        started, finish, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def slow(call):
+            started.set()
+            await finish.wait()
+            completed.set()
+        self.hass.services.async_register('test', 'slow', slow)
+        await self.assign(cooking=[{'action':'test.slow'}])
+        with patch('custom_components.kitchen_dashboard.ACK_TIMEOUT', .1):
+            self.assertTrue(await self.gesture('cooking','press','long'))
+            self.assertTrue(started.is_set())
+            self.assertFalse(completed.is_set())
+            finish.set()
+            await asyncio.wait_for(completed.wait(), 2)
+        await self.assign(cooking=[{'delay':10},{'action':'test.slow'}])
+        started.clear()
+        hub = self.entry.runtime_data
+        await self.fake.press('cooking', 'cancel')
+        async with asyncio.timeout(2):
+            while not hub.action_contexts:
+                await asyncio.sleep(.01)
+        await self.hass.config_entries.async_reload(self.entry.entry_id)
+        self.assertFalse(hub.action_contexts)
+        self.assertFalse(started.is_set())
+        self.assertEqual(len(self.fake.acks), 1)
+
+    async def test_button_cannot_trigger_itself_through_its_action(self):
+        await self.setup_entry()
+        await self.assign(cooking=[{'action':'button.press', 'target':{
+            'entity_id':'button.kitchen_dashboard_test_custom_button_1'}}])
+        self.assertFalse(await self.gesture('cooking','press','loop'))
+        self.assertFalse(any(c['type']=='press' for c in self.fake.commands))
 
     async def test_missing_scene_failure_and_no_local_replay_command(self):
         await self.setup_entry()

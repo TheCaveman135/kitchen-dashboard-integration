@@ -1,4 +1,4 @@
-"""Wake the dashboard or activate its configured scene buttons."""
+"""Wake the dashboard or activate its configured buttons."""
 from homeassistant.components.button import ButtonEntity
 from homeassistant.exceptions import HomeAssistantError
 from .client import CannotConnect
@@ -23,6 +23,9 @@ class DashboardButton(DashboardEntity, ButtonEntity):
         self._attr_icon = hub.entry.options.get(f'{slot}_icon', DEFAULT_APPEARANCE[slot]['icon']) if slot != 'wake' else 'mdi:monitor'
 
     async def async_press(self):
+        if (self.slot != 'wake' and self._context is not None
+                and self._context.id in self.hub.action_contexts):
+            raise HomeAssistantError('A dashboard action cannot press its own dashboard buttons')
         try:
             if self.slot == 'wake':
                 await self.hub.client.request('wake')
